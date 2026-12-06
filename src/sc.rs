@@ -294,7 +294,7 @@ fn http_head_len(url: &str, secs: u64) -> Option<u64> {
 
 /// Last-resort id, same one the iOS client ships with. It is replaced by the
 /// scraped value as soon as that succeeds.
-pub const FALLBACK_CLIENT_ID: &str = "OGA0P5R5U4CpyooNe9OUcnjIMxao2hB2";
+pub const FALLBACK_CLIENT_ID: &str = "EIaYzZALUWVfppZ7Y5MXb70vtNM4b2D3";
 
 pub fn find_client_id(js: &str) -> Option<String> {
     for (index, _) in js.match_indices("client_id") {
