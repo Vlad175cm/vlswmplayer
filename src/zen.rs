@@ -1,4 +1,5 @@
 use crate::sc::Track;
+use crate::zen_history::{ARTIST_LIMIT, HISTORY_LIMIT};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
 pub const QUEUE_TARGET: usize = 20;
@@ -155,6 +156,9 @@ pub struct Zen {
     seen: HashSet<String>,
     excluded: HashSet<String>,
     liked: HashSet<String>,
+    history: VecDeque<String>,
+    history_set: HashSet<String>,
+    played_artists: VecDeque<String>,
 }
 
 impl Zen {
@@ -173,7 +177,103 @@ impl Zen {
             seen: HashSet::new(),
             excluded: HashSet::new(),
             liked: HashSet::new(),
+            history: VecDeque::new(),
+            history_set: HashSet::new(),
+            played_artists: VecDeque::new(),
         }
+    }
+
+    pub fn load_history(&mut self, played: Vec<String>, artists: Vec<String>) {
+        self.history.clear();
+        self.history_set.clear();
+        for id in played {
+            if self.history_set.insert(id.clone()) {
+                self.history.push_back(id);
+            }
+        }
+        while self.history.len() > HISTORY_LIMIT {
+            if let Some(old) = self.history.pop_front() {
+                self.history_set.remove(&old);
+            }
+        }
+        self.played_artists.clear();
+        for artist in artists {
+            let artist = artist.trim().to_lowercase();
+            if artist.is_empty() || self.played_artists.contains(&artist) {
+                continue;
+            }
+            self.played_artists.push_back(artist);
+        }
+        while self.played_artists.len() > ARTIST_LIMIT {
+            self.played_artists.pop_front();
+        }
+    }
+
+    pub fn history_snapshot(&self) -> (Vec<String>, Vec<String>) {
+        (
+            self.history.iter().cloned().collect(),
+            self.played_artists.iter().cloned().collect(),
+        )
+    }
+
+    pub fn history_len(&self) -> usize {
+        self.history.len()
+    }
+
+    pub fn record_started(&mut self, track: &Track) {
+        if self.history_set.insert(track.id.clone()) {
+            self.history.push_back(track.id.clone());
+            while self.history.len() > HISTORY_LIMIT {
+                if let Some(old) = self.history.pop_front() {
+                    self.history_set.remove(&old);
+                }
+            }
+        }
+        let artist = artist_of(track);
+        if !artist.is_empty() {
+            if let Some(position) = self.played_artists.iter().position(|known| known == &artist) {
+                self.played_artists.remove(position);
+            }
+            self.played_artists.push_back(artist);
+            while self.played_artists.len() > ARTIST_LIMIT {
+                self.played_artists.pop_front();
+            }
+        }
+    }
+
+    pub fn clear_history(&mut self) {
+        self.history.clear();
+        self.history_set.clear();
+        self.played_artists.clear();
+    }
+
+    /// Stops the current wave but keeps the persistent history.
+    pub fn stop_wave(&mut self) {
+        self.queue.clear();
+        self.index = 0;
+        self.active = false;
+        self.loading = false;
+        self.error = None;
+        self.weights.clear();
+        self.base_weights.clear();
+        self.pool.clear();
+        self.recent.clear();
+        self.seen.clear();
+        self.excluded.clear();
+        self.liked.clear();
+    }
+
+    /// Drops the oldest tracks so the wave can continue when everything is exhausted.
+    pub fn forget_oldest(&mut self, count: usize) -> usize {
+        let mut removed = 0;
+        for _ in 0..count {
+            let Some(old) = self.history.pop_front() else {
+                break;
+            };
+            self.history_set.remove(&old);
+            removed += 1;
+        }
+        removed
     }
 
     pub fn begin(&mut self, likes: &[Track]) -> bool {
@@ -268,11 +368,12 @@ impl Zen {
             || self.seen.contains(&track.id)
             || self.excluded.contains(&track.id)
             || self.liked.contains(&track.id)
+            || self.history_set.contains(&track.id)
         {
             return false;
         }
         let artist = artist_of(track);
-        !self.recent.contains(&artist)
+        !self.recent.contains(&artist) && !self.played_artists.contains(&artist)
     }
 
     /// Moves to the next queued track. Returns None when the queue needs a refill.
@@ -327,6 +428,31 @@ impl Zen {
             self.queue = other.queue;
             self.seen = other.seen;
             self.recent = other.recent;
+
+            let current_history: Vec<String> = self.history.iter().cloned().collect();
+            self.history = other.history;
+            self.history_set = other.history_set;
+            for id in current_history {
+                if self.history_set.insert(id.clone()) {
+                    self.history.push_back(id);
+                }
+            }
+            while self.history.len() > HISTORY_LIMIT {
+                if let Some(old) = self.history.pop_front() {
+                    self.history_set.remove(&old);
+                }
+            }
+
+            let current_artists: Vec<String> = self.played_artists.iter().cloned().collect();
+            self.played_artists = other.played_artists;
+            for artist in current_artists {
+                if !self.played_artists.contains(&artist) {
+                    self.played_artists.push_back(artist);
+                }
+            }
+            while self.played_artists.len() > ARTIST_LIMIT {
+                self.played_artists.pop_front();
+            }
         }
         self.loading = false;
         if self.index >= self.queue.len() {
@@ -512,5 +638,37 @@ mod tests {
         assert_eq!(zen.index, 1);
         assert_eq!(zen.current().unwrap().id, "2");
         assert!(zen.queue.len() >= 5);
+    }
+
+    #[test]
+    fn history_filters_tracks_and_artists() {
+        let mut zen = Zen::new();
+        zen.load_history(vec!["1".into()], vec!["artist".into()]);
+        zen.begin(&[track("seed", "seed", "Trap")]);
+        zen.enqueue(
+            vec![
+                track("1", "a", "Trap"),
+                track("2", "artist", "Trap"),
+                track("3", "c", "Trap"),
+            ],
+            Genre::HipHop,
+        );
+        assert_eq!(zen.queue.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["3"]);
+    }
+
+    #[test]
+    fn history_survives_begin_and_forgets_oldest() {
+        let mut zen = Zen::new();
+        zen.load_history(
+            vec!["1".into(), "2".into(), "3".into()],
+            vec!["a".into()],
+        );
+        zen.record_started(&track("4", "d", "Trap"));
+        zen.begin(&[track("seed", "seed", "Trap")]);
+        let (played, _) = zen.history_snapshot();
+        assert_eq!(played, vec!["1", "2", "3", "4"]);
+        assert_eq!(zen.forget_oldest(3), 3);
+        let (played, _) = zen.history_snapshot();
+        assert_eq!(played, vec!["4"]);
     }
 }

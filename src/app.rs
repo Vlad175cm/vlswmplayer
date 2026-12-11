@@ -3,9 +3,9 @@ use crate::model::{self, Model, Msg};
 use crate::sc::{self, Track};
 use crate::theme;
 use crate::zen::{self, Genre, Zen};
+use crate::zen_history;
 use crate::{artwork, cache, config, input, library, likes, mpv, ui};
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::{Duration, Instant};
 
@@ -76,6 +76,8 @@ impl App {
         let cfg = config::Config::load(&config::default_path());
         let mut model = Model::new();
         model.query = cfg.last_query.clone();
+        let history = zen_history::load();
+        model.zen.load_history(history.played, history.artists);
 
         let player = mpv::Player::new(cfg.volume).ok();
         model.liked = likes::load(&likes::default_path());
@@ -232,6 +234,28 @@ impl App {
         });
     }
 
+    fn save_zen_history(&self) {
+        let (played, artists) = self.model.zen.history_snapshot();
+        let _ = zen_history::save(&zen_history::History { played, artists });
+    }
+
+    fn clear_zen_history(&mut self) {
+        self.zen_gen += 1;
+        self.zen_waiting = false;
+        self.zen_refilling = false;
+        self.model.zen.clear_history();
+        self.model.zen.loading = false;
+        self.save_zen_history();
+        self.model.status = Some("ZEN HISTORY CLEARED".to_owned());
+    }
+
+    fn play_zen(&mut self, track: Track, ctx: &egui::Context) {
+        self.model.source = crate::model::View::Zen;
+        self.model.zen.record_started(&track);
+        self.save_zen_history();
+        self.play_track(track, ctx);
+    }
+
     fn zen_start(&mut self, ctx: &egui::Context) {
         if self.model.zen.loading {
             return;
@@ -248,6 +272,7 @@ impl App {
         self.model.zen.error = None;
         self.model.status = Some("TUNING".to_owned());
         let likes = self.model.liked.clone();
+        let zen_seed = self.model.zen.clone();
         let tx = self.tx.clone();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
@@ -261,7 +286,7 @@ impl App {
                 return;
             };
             let liked = hydrate_likes(&likes, &cid);
-            let mut zen = Zen::new();
+            let mut zen = zen_seed;
             if !zen.begin(&liked) {
                 let _ = tx.send(Msg::ZenReady {
                     serial,
@@ -323,8 +348,7 @@ impl App {
             self.model.zen.next()
         };
         if let Some(track) = next {
-            self.model.source = crate::model::View::Zen;
-            self.play_track(track, ctx);
+            self.play_zen(track, ctx);
             self.zen_refill(ctx);
         } else {
             self.zen_waiting = true;
@@ -346,8 +370,7 @@ impl App {
     pub fn prev_and_play(&mut self, ctx: &egui::Context) {
         if self.model.source == crate::model::View::Zen {
             if let Some(track) = self.model.zen.previous() {
-                self.model.source = crate::model::View::Zen;
-                self.play_track(track, ctx);
+                self.play_zen(track, ctx);
             }
             return;
         }
@@ -376,7 +399,7 @@ impl App {
                 self.zen_gen += 1;
                 self.zen_waiting = false;
                 self.zen_refilling = false;
-                self.model.zen = Zen::new();
+                self.model.zen.stop_wave();
             }
             self.model.source = self.model.view;
             self.play_track(track, ctx);
@@ -567,6 +590,9 @@ impl App {
                     } else if self.menu_open && key == egui::Key::Num2 {
                         self.open_dialog(DialogKind::ImportLikes);
                         self.dialog_swallow = true;
+                    } else if self.menu_open && key == egui::Key::Num3 {
+                        self.menu_open = false;
+                        self.clear_zen_history();
                     } else if modifiers.ctrl && modifiers.shift && key == egui::Key::C {
                         match self.cache.clear() {
                             Ok(_) => self.model.status = Some("CACHE CLEARED".to_owned()),
@@ -617,6 +643,7 @@ impl App {
                             match index {
                                 0 => self.open_dialog(DialogKind::ExportLikes),
                                 1 => self.open_dialog(DialogKind::ImportLikes),
+                                2 => self.clear_zen_history(),
                                 _ => {}
                             }
                             return;
@@ -829,10 +856,10 @@ impl App {
                     match result {
                         Ok(zen) => {
                             self.model.zen = zen;
+                            self.save_zen_history();
                             self.zen_waiting = false;
-                            self.model.source = crate::model::View::Zen;
                             if let Some(track) = self.model.zen.current().cloned() {
-                                self.play_track(track, ctx);
+                                self.play_zen(track, ctx);
                                 self.zen_refill(ctx);
                             } else {
                                 self.model.status = Some("ZEN: NOTHING FOUND".to_owned());
@@ -854,11 +881,11 @@ impl App {
                     match result {
                         Ok(zen) => {
                             self.model.zen.merge_queue(zen);
+                            self.save_zen_history();
                             if self.zen_waiting {
                                 if let Some(track) = self.model.zen.next() {
                                     self.zen_waiting = false;
-                                    self.model.source = crate::model::View::Zen;
-                                    self.play_track(track, ctx);
+                                    self.play_zen(track, ctx);
                                     self.zen_refill(ctx);
                                 } else {
                                     self.model.status =
@@ -996,37 +1023,48 @@ fn hydrate_likes(likes: &[Track], cid: &str) -> Vec<Track> {
 }
 
 fn fill_zen(zen: &mut Zen, likes: &[Track], cid: &str, rounds: usize) {
-    for _ in 0..rounds {
-        if zen.queue.len() >= zen::QUEUE_TARGET {
+    for attempt in 0..4 {
+        if attempt > 0 {
+            zen.forget_oldest(100);
+        }
+        for _ in 0..rounds {
+            if zen.queue.len() >= zen::QUEUE_TARGET {
+                break;
+            }
+            let Some(genre) = zen.next_genre() else {
+                break;
+            };
+            let seeds: Vec<&Track> = likes
+                .iter()
+                .filter(|track| Genre::from_tags(&track.genre, &track.tags) == genre)
+                .collect();
+            let mut candidates = Vec::new();
+
+            // The three requests are independent; run them together so the first
+            // track does not wait for a full sequential round.
+            std::thread::scope(|scope| {
+                let mut handles = Vec::new();
+                for seed in seeds.iter().take(2) {
+                    handles.push(scope.spawn(move || sc::related_tracks(&seed.id, cid, 20)));
+                }
+                if genre != Genre::Other {
+                    handles.push(scope.spawn(|| sc::search_api_limit(genre.query(), cid, 20)));
+                }
+                for handle in handles {
+                    if let Ok(Ok(mut tracks)) = handle.join() {
+                        candidates.append(&mut tracks);
+                    }
+                }
+            });
+
+            zen.enqueue(candidates, genre);
+        }
+        if !zen.queue.is_empty() {
             break;
         }
-        let Some(genre) = zen.next_genre() else {
+        if zen.history_len() == 0 {
             break;
-        };
-        let seeds: Vec<&Track> = likes
-            .iter()
-            .filter(|track| Genre::from_tags(&track.genre, &track.tags) == genre)
-            .collect();
-        let mut candidates = Vec::new();
-
-        // The three requests are independent; run them together so the first
-        // track does not wait for a full sequential round.
-        std::thread::scope(|scope| {
-            let mut handles = Vec::new();
-            for seed in seeds.iter().take(2) {
-                handles.push(scope.spawn(move || sc::related_tracks(&seed.id, cid, 20)));
-            }
-            if genre != Genre::Other {
-                handles.push(scope.spawn(|| sc::search_api_limit(genre.query(), cid, 20)));
-            }
-            for handle in handles {
-                if let Ok(Ok(mut tracks)) = handle.join() {
-                    candidates.append(&mut tracks);
-                }
-            }
-        });
-
-        zen.enqueue(candidates, genre);
+        }
     }
 
     if zen.queue.is_empty() {

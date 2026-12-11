@@ -241,7 +241,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
         let width = 210.0;
         let panel = Rect::from_min_size(
             Pos2::new(full.right() - PAD - width, header.bottom() + 4.0),
-            Vec2::new(width, 54.0),
+            Vec2::new(width, 80.0),
         );
         p.rect_filled(panel, CornerRadius::ZERO, pal.bg);
         p.rect_stroke(
@@ -250,7 +250,7 @@ pub fn draw(app: &mut App, ui: &mut egui::Ui) {
             Stroke::new(1.0, pal.fg),
             StrokeKind::Inside,
         );
-        for (index, label) in ["EXPORT LIKES", "IMPORT LIKES"].iter().enumerate() {
+        for (index, label) in ["EXPORT LIKES", "IMPORT LIKES", "CLEAR ZEN HISTORY"].iter().enumerate() {
             let item = Rect::from_min_size(
                 Pos2::new(panel.left() + 1.0, panel.top() + 1.0 + index as f32 * 26.0),
                 Vec2::new(width - 2.0, 26.0),

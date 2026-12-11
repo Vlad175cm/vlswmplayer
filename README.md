@@ -18,8 +18,9 @@ a separate app on top of it.
 - **ZEN** — my personal SoundCloud wave, built from the tracks I like. I group
   them into broad genres, pull similar tracks through SoundCloud's related
   endpoint and genre search, never repeat a track, and keep the same artist out
-  of the last ten tracks. It is my attempt at a Yandex Music "My Wave" for
-  SoundCloud.
+  of the last ten tracks. I remember the last 1000 tracks I started in ZEN and
+  the last artists, so a full restart does not bring them back. It is my
+  attempt at a Yandex Music "My Wave" for SoundCloud.
 - **Search** SoundCloud tracks without logging in, through the same public
   `api-v2` endpoint the web player uses.
 - **Streams instantly** — the resolved HLS stream goes straight to `mpv`,
@@ -65,7 +66,7 @@ cd vlswmplayer
 - `~/.local/share/icons/hicolor/256x256/apps/vlswmplayer.png`
 
 Pass a local file if you already downloaded one:
-`./install.sh ~/Downloads/vlswmplayer-1.4.0-x86_64.AppImage`.
+`./install.sh ~/Downloads/vlswmplayer-1.4.2-x86_64.AppImage`.
 The file is copied, so the build in the source tree stays where it is.
 
 ### Update
@@ -82,14 +83,14 @@ entry and the icon. Your likes (`~/.config/vlswmplayer`) and the track cache
 ### Run without installing
 
 ```bash
-chmod +x vlswmplayer-1.4.0-x86_64.AppImage
-./vlswmplayer-1.4.0-x86_64.AppImage
+chmod +x vlswmplayer-1.4.2-x86_64.AppImage
+./vlswmplayer-1.4.2-x86_64.AppImage
 ```
 
 If FUSE is not available:
 
 ```bash
-./vlswmplayer-1.4.0-x86_64.AppImage --appimage-extract-and-run
+./vlswmplayer-1.4.2-x86_64.AppImage --appimage-extract-and-run
 ```
 
 ## Controls
@@ -102,8 +103,8 @@ If FUSE is not available:
 | `↑` / `↓` | volume ±5 |
 | `TAB` | switch `ZEN` / `SEARCH` / `LIKES` |
 | `F` | like or unlike the selected track (on ZEN — the current one) |
-| `M` | open the menu (export or import likes) |
-| `1` / `2` | menu items while the menu is open |
+| `M` | open the menu (export or import likes, clear ZEN history) |
+| `1` / `2` / `3` | menu items while the menu is open |
 | `CTRL+SHIFT+C` | clear the track cache |
 | `/` | focus the search field |
 | `ENTER` | play the selected track; on ZEN — start or pause the wave |
@@ -120,6 +121,7 @@ scrolls the list.
 | `~/.config/vlswmplayer/likes.json` | liked tracks |
 | `~/.cache/vlswmplayer/tracks/` | cached audio, one file per track |
 | `~/.cache/vlswmplayer/client_id` | SoundCloud client id refreshed from the website |
+| `~/.local/share/vlswmplayer/zen_history.json` | last 1000 started ZEN tracks and artists |
 
 Config example:
 

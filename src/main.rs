@@ -12,6 +12,7 @@ mod theme;
 mod ui;
 mod util;
 mod zen;
+mod zen_history;
 
 use eframe::egui;
 
