@@ -17,12 +17,22 @@ fn to_value(track: &Track) -> Value {
         "id": track.id,
         "title": track.title,
         "artist": track.artist,
+        "artist_key": track.artist_key,
+        "uploader_id": track.uploader_id,
         "duration": track.duration,
         "url": track.url,
         "artwork": track.artwork,
         "genre": track.genre,
         "tags": track.tags,
     })
+}
+
+fn id_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => Some(text.clone()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => None,
+    }
 }
 
 fn from_value(value: &Value) -> Option<Track> {
@@ -39,6 +49,15 @@ fn from_value(value: &Value) -> Option<Track> {
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_owned(),
+        artist_key: value
+            .get("artist_key")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned(),
+        uploader_id: value
+            .get("uploader_id")
+            .and_then(id_text)
+            .unwrap_or_default(),
         duration: value.get("duration").and_then(Value::as_u64).unwrap_or(0),
         url: value
             .get("url")
@@ -166,6 +185,8 @@ mod tests {
         assert_eq!(tracks.len(), 1);
         assert_eq!(tracks[0].genre, "");
         assert_eq!(tracks[0].tags, "");
+        assert_eq!(tracks[0].artist_key, "");
+        assert_eq!(tracks[0].uploader_id, "");
     }
 
     #[test]
@@ -173,11 +194,22 @@ mod tests {
         let track = Track {
             genre: "Hip-hop & Rap".into(),
             tags: "trap drill".into(),
+            artist_key: "Normalized Artist".into(),
+            uploader_id: "42".into(),
             ..track("1")
         };
         let text = to_text(&[track]);
         let back = parse(&text);
         assert_eq!(back[0].genre, "Hip-hop & Rap");
         assert_eq!(back[0].tags, "trap drill");
+        assert_eq!(back[0].artist_key, "Normalized Artist");
+        assert_eq!(back[0].uploader_id, "42");
+    }
+
+    #[test]
+    fn numeric_uploader_id_is_read() {
+        let text = r#"[{"id":"1","uploader_id":456}]"#;
+        let tracks = parse(text);
+        assert_eq!(tracks[0].uploader_id, "456");
     }
 }

@@ -25,10 +25,13 @@ pub enum Msg {
     ZenReady {
         serial: u64,
         liked: Vec<Track>,
+        forgotten: usize,
         result: Result<crate::zen::Zen, String>,
     },
     ZenMore {
         serial: u64,
+        liked: Vec<Track>,
+        forgotten: usize,
         result: Result<crate::zen::Zen, String>,
     },
 }

@@ -1,4 +1,5 @@
-use serde_json::Value;
+use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -14,6 +15,7 @@ pub struct Track {
     pub title: String,
     pub artist: String,
     pub artist_key: String,
+    pub uploader_id: String,
     pub duration: u64,
     pub url: String,
     pub artwork: Option<String>,
@@ -30,6 +32,7 @@ impl Default for Track {
             title: String::new(),
             artist: String::new(),
             artist_key: String::new(),
+            uploader_id: String::new(),
             duration: 0,
             url: String::new(),
             artwork: None,
@@ -100,6 +103,7 @@ pub fn parse_search(json: &str) -> Result<Vec<Track>, String> {
             title,
             artist_key,
             artist,
+            uploader_id: String::new(),
             duration,
             url: url.to_owned(),
             artwork,
@@ -236,6 +240,72 @@ fn http_get_timeout(url: &str, secs: u64) -> Result<String, String> {
 
 fn http_get(url: &str) -> Result<String, String> {
     http_get_timeout(url, 8)
+}
+
+pub fn is_auth_error(error: &str) -> bool {
+    error.contains("401") || error.contains("403")
+}
+
+fn with_client_id(url: &str, cid: &str) -> String {
+    if url.contains("client_id=") {
+        url.to_owned()
+    } else if url.contains('?') {
+        format!("{url}&client_id={}", encode(cid))
+    } else {
+        format!("{url}?client_id={}", encode(cid))
+    }
+}
+
+/// Follows SoundCloud's `next_href` pagination and merges every page's
+/// `collection` into one JSON document. A later-page failure keeps the pages
+/// already fetched; a first-page failure is returned as an error.
+fn fetch_collection_pages(
+    first_url: &str,
+    cid: &str,
+    max_pages: usize,
+) -> Result<String, String> {
+    fetch_collection_pages_with(first_url, cid, max_pages, http_get)
+}
+
+fn fetch_collection_pages_with<F>(
+    first_url: &str,
+    cid: &str,
+    max_pages: usize,
+    mut fetch: F,
+) -> Result<String, String>
+where
+    F: FnMut(&str) -> Result<String, String>,
+{
+    let mut collection = Vec::new();
+    let mut next = Some(first_url.to_owned());
+    let mut visited = HashSet::new();
+    let mut pages = 0;
+    while let Some(url) = next.take() {
+        if pages >= max_pages || !visited.insert(url.clone()) {
+            break;
+        }
+        let request_url = with_client_id(&url, cid);
+        let body = match fetch(&request_url) {
+            Ok(body) => body,
+            Err(error) if pages == 0 || is_auth_error(&error) => return Err(error),
+            Err(_) => break,
+        };
+        let value: Value = match serde_json::from_str(&body) {
+            Ok(value) => value,
+            Err(error) if pages == 0 => return Err(error.to_string()),
+            Err(_) => break,
+        };
+        if let Some(items) = value.get("collection").and_then(Value::as_array) {
+            collection.extend(items.iter().cloned());
+        }
+        next = value
+            .get("next_href")
+            .and_then(Value::as_str)
+            .filter(|href| !href.is_empty())
+            .map(str::to_owned);
+        pages += 1;
+    }
+    serde_json::to_string(&json!({ "collection": collection })).map_err(|e| e.to_string())
 }
 
 pub fn parse_client_id(text: &str) -> Option<String> {
@@ -446,6 +516,11 @@ fn track_from_api(item: &Value) -> Option<Track> {
     let artist = text(item.get("user").and_then(|u| u.get("username")))
         .unwrap_or("unknown")
         .to_owned();
+    let uploader_id = item
+        .get("user")
+        .and_then(|user| user.get("id"))
+        .and_then(id_of)
+        .unwrap_or_default();
     let title = text(item.get("title")).unwrap_or("untitled").to_owned();
     let artist_key = text(item.get("publisher_metadata").and_then(|p| p.get("artist")))
         .map(str::to_owned)
@@ -457,6 +532,7 @@ fn track_from_api(item: &Value) -> Option<Track> {
         title,
         artist,
         artist_key,
+        uploader_id,
         duration,
         url: permalink,
         artwork: text(item.get("artwork_url")).map(artwork_big),
@@ -469,28 +545,112 @@ fn track_from_api(item: &Value) -> Option<Track> {
     })
 }
 
-pub fn search_api_limit(query: &str, cid: &str, limit: usize) -> Result<Vec<Track>, String> {
+pub fn search_api(query: &str, cid: &str) -> Result<Vec<Track>, String> {
     let url = format!(
-        "https://api-v2.soundcloud.com/search/tracks?q={}&client_id={}&limit={}",
+        "https://api-v2.soundcloud.com/search/tracks?q={}&client_id={}&limit=10",
         encode(query),
-        encode(cid),
-        limit
+        encode(cid)
     );
     parse_api_search(&http_get(&url)?)
 }
 
-pub fn search_api(query: &str, cid: &str) -> Result<Vec<Track>, String> {
-    search_api_limit(query, cid, 10)
-}
-
-pub fn related_tracks(id: &str, cid: &str, limit: usize) -> Result<Vec<Track>, String> {
+pub fn related_json(id: &str, cid: &str, limit: usize) -> Result<String, String> {
     let url = format!(
         "https://api-v2.soundcloud.com/tracks/{}/related?client_id={}&limit={}",
         encode(id),
         encode(cid),
         limit
     );
-    parse_api_search(&http_get(&url)?)
+    http_get(&url)
+}
+
+#[allow(dead_code)]
+pub fn related_tracks(id: &str, cid: &str, limit: usize) -> Result<Vec<Track>, String> {
+    parse_api_search(&related_json(id, cid, limit)?)
+}
+
+pub fn parse_user_likes(json: &str) -> Result<Vec<Track>, String> {
+    let root: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let Some(items) = root.get("collection").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut tracks = Vec::new();
+    for item in items {
+        if item.get("kind").and_then(Value::as_str) != Some("like") {
+            continue;
+        }
+        let Some(track) = item.get("track") else {
+            continue;
+        };
+        if let Some(track) = track_from_api(track)
+            && !track.media.is_empty()
+        {
+            tracks.push(track);
+        }
+    }
+    Ok(tracks)
+}
+
+pub fn user_likes_json(user_id: &str, cid: &str, limit: usize) -> Result<String, String> {
+    let url = format!(
+        "https://api-v2.soundcloud.com/users/{}/likes?client_id={}&limit={}",
+        encode(user_id),
+        encode(cid),
+        limit
+    );
+    http_get(&url)
+}
+
+#[allow(dead_code)]
+pub fn user_likes(user_id: &str, cid: &str, limit: usize) -> Result<Vec<Track>, String> {
+    parse_user_likes(&user_likes_json(user_id, cid, limit)?)
+}
+
+pub fn parse_user_tracks(json: &str) -> Result<Vec<Track>, String> {
+    let root: Value = serde_json::from_str(json).map_err(|e| e.to_string())?;
+    let Some(items) = root.get("collection").and_then(Value::as_array) else {
+        return Ok(Vec::new());
+    };
+    let mut tracks = Vec::new();
+    for item in items {
+        if let Some(kind) = item.get("kind").and_then(Value::as_str)
+            && kind != "track"
+        {
+            continue;
+        }
+        let value = item.get("track").unwrap_or(item);
+        if let Some(track) = track_from_api(value)
+            && !track.media.is_empty()
+        {
+            tracks.push(track);
+        }
+    }
+    Ok(tracks)
+}
+
+pub fn user_tracks_json(user_id: &str, cid: &str, limit: usize) -> Result<String, String> {
+    let url = format!(
+        "https://api-v2.soundcloud.com/users/{}/tracks?client_id={}&limit={}",
+        encode(user_id),
+        encode(cid),
+        limit
+    );
+    http_get(&url)
+}
+
+/// Fetches every page of an uploader's tracks, following `next_href`.
+pub fn user_tracks_json_all(user_id: &str, cid: &str) -> Result<String, String> {
+    let url = format!(
+        "https://api-v2.soundcloud.com/users/{}/tracks?client_id={}&limit=100&linked_partitioning=1",
+        encode(user_id),
+        encode(cid)
+    );
+    fetch_collection_pages(&url, cid, 50)
+}
+
+#[allow(dead_code)]
+pub fn user_tracks(user_id: &str, cid: &str, limit: usize) -> Result<Vec<Track>, String> {
+    parse_user_tracks(&user_tracks_json(user_id, cid, limit)?)
 }
 
 /// Fetches full track objects for ids, in chunks the API accepts.
@@ -864,6 +1024,162 @@ mod tests {
         assert_eq!(without_media[0].genre, "Ambient");
         assert_eq!(without_media[0].tags, "chill");
         assert_eq!(without_media[1].genre, "Rap");
+    }
+
+    #[test]
+    fn parses_user_likes_with_uploader_id_and_media() {
+        let json = r#"{
+            "collection": [
+                {
+                    "kind": "like",
+                    "track": {
+                        "id": 101,
+                        "title": "Liked",
+                        "duration": 120000,
+                        "permalink_url": "https://soundcloud.com/a/liked",
+                        "user": {"id": 77, "username": "artist-a"},
+                        "media": {"transcodings": [
+                            {"url": "https://media/1", "preset": "aac_160k",
+                             "format": {"protocol": "hls"}}
+                        ]}
+                    }
+                },
+                {"kind": "track", "id": 102, "title": "Not a like",
+                 "permalink_url": "p", "user": {"id": 5, "username": "b"}},
+                {
+                    "kind": "like",
+                    "track": {
+                        "id": 103,
+                        "title": "No media",
+                        "permalink_url": "https://soundcloud.com/a/no-media",
+                        "user": {"id": 77, "username": "artist-a"},
+                        "media": {"transcodings": [
+                            {"url": "https://media/2", "preset": "aac_160k",
+                             "format": {"protocol": "cbc-encrypted-hls"}}
+                        ]}
+                    }
+                }
+            ]
+        }"#;
+        let tracks = parse_user_likes(json).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "101");
+        assert_eq!(tracks[0].artist, "artist-a");
+        assert_eq!(tracks[0].uploader_id, "77");
+        assert_eq!(tracks[0].media.len(), 1);
+        assert_eq!(tracks[0].duration, 120);
+        assert_eq!(
+            tracks[0].url,
+            "https://soundcloud.com/a/liked"
+        );
+    }
+
+    #[test]
+    fn parses_user_tracks_collection() {
+        let json = r#"{
+            "collection": [
+                {
+                    "id": 201,
+                    "kind": "track",
+                    "title": "Own track",
+                    "duration": 91000,
+                    "permalink_url": "https://soundcloud.com/artist/own",
+                    "user": {"id": "88", "username": "artist"},
+                    "media": {"transcodings": [
+                        {"url": "https://media/3", "preset": "aac_96k",
+                         "format": {"protocol": "hls"}}
+                    ]}
+                },
+                {
+                    "kind": "playlist",
+                    "id": 999,
+                    "title": "ignore"
+                }
+            ]
+        }"#;
+        let tracks = parse_user_tracks(json).unwrap();
+        assert_eq!(tracks.len(), 1);
+        assert_eq!(tracks[0].id, "201");
+        assert_eq!(tracks[0].uploader_id, "88");
+        assert_eq!(tracks[0].artist, "artist");
+        assert_eq!(tracks[0].media[0].preset, "aac_96k");
+    }
+
+    #[test]
+    fn malformed_user_collections_are_empty_or_errors() {
+        assert!(parse_user_likes("not json").is_err());
+        assert!(parse_user_tracks("not json").is_err());
+        assert!(parse_user_likes("{}").unwrap().is_empty());
+        assert!(parse_user_tracks("{}").unwrap().is_empty());
+    }
+
+    #[test]
+    fn recognizes_auth_errors() {
+        assert!(is_auth_error("http status: 401"));
+        assert!(is_auth_error("http status: 403"));
+        assert!(!is_auth_error("timeout"));
+    }
+
+    #[test]
+    fn next_href_url_gets_client_id_once() {
+        assert_eq!(
+            with_client_id("https://api/tracks?next=1", "abc"),
+            "https://api/tracks?next=1&client_id=abc"
+        );
+        assert_eq!(
+            with_client_id("https://api/tracks?client_id=abc&next=1", "other"),
+            "https://api/tracks?client_id=abc&next=1"
+        );
+    }
+
+    #[test]
+    fn pagination_merges_pages_and_follows_next_href() {
+        let mut urls = Vec::new();
+        let body = fetch_collection_pages_with(
+            "https://api/users/1/tracks?client_id=abc&limit=100",
+            "abc",
+            10,
+            |url| {
+                urls.push(url.to_owned());
+                if urls.len() == 1 {
+                    Ok(
+                        r#"{"collection":[{"id":1,"kind":"track"}],"next_href":"https://api/next?cursor=2"}"#
+                            .to_owned(),
+                    )
+                } else {
+                    Ok(r#"{"collection":[{"id":2,"kind":"track"}]}"#.to_owned())
+                }
+            },
+        )
+        .unwrap();
+        let value: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(value["collection"].as_array().unwrap().len(), 2);
+        assert_eq!(value["collection"][1]["id"], 2);
+        assert_eq!(
+            urls,
+            vec![
+                "https://api/users/1/tracks?client_id=abc&limit=100".to_owned(),
+                "https://api/next?cursor=2&client_id=abc".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn pagination_propagates_auth_error_on_later_pages() {
+        let error = fetch_collection_pages_with(
+            "https://api/users/1/tracks?client_id=abc",
+            "abc",
+            10,
+            |url| {
+                if url.contains("cursor=2") {
+                    Err("http status: 401".to_owned())
+                } else {
+                    Ok(r#"{"collection":[],"next_href":"https://api/next?cursor=2"}"#.to_owned())
+                }
+            },
+        )
+        .unwrap_err();
+        assert!(is_auth_error(&error));
     }
 
     #[test]

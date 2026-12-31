@@ -3,7 +3,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,6 +14,9 @@ pub struct State {
     pub idle: bool,
     pub volume: u8,
     pub failed: bool,
+    loaded: bool,
+    load_sent: bool,
+    started: bool,
 }
 
 impl Default for State {
@@ -26,7 +28,65 @@ impl Default for State {
             idle: true,
             volume: 0,
             failed: false,
+            loaded: false,
+            load_sent: false,
+            started: false,
         }
+    }
+}
+
+impl State {
+    fn expect_load(&mut self) {
+        self.idle = false;
+        self.failed = false;
+        self.position = 0;
+        self.duration = 0;
+        self.loaded = false;
+        self.load_sent = false;
+        self.started = false;
+    }
+
+    fn begin_load(&mut self) {
+        self.expect_load();
+        self.load_sent = true;
+    }
+
+    fn on_start_file(&mut self) {
+        if self.load_sent {
+            self.started = true;
+            self.idle = false;
+        }
+    }
+
+    fn on_file_loaded(&mut self) {
+        if !(self.load_sent && self.started) {
+            return;
+        }
+        self.loaded = true;
+        self.idle = false;
+        self.load_sent = false;
+        self.started = false;
+    }
+
+    /// Applies an end-file event only when it belongs to the current loaded
+    /// file or to a load we started and saw begin. Otherwise it is a stale
+    /// event from a replaced track and must not fail/skip the next track.
+    fn on_end_file(&mut self, failed: bool) -> bool {
+        if !(self.loaded || (self.load_sent && self.started)) {
+            return false;
+        }
+        self.failed = failed;
+        self.idle = true;
+        if !failed {
+            self.position = self.duration;
+        }
+        self.load_sent = false;
+        self.started = false;
+        true
+    }
+
+    fn finished(&self) -> bool {
+        self.loaded && self.idle
     }
 }
 
@@ -53,7 +113,6 @@ pub struct Player {
     socket: PathBuf,
     writer: UnixStream,
     shared: Arc<Mutex<State>>,
-    loaded: Arc<AtomicBool>,
 }
 
 impl Player {
@@ -106,10 +165,8 @@ impl Player {
             idle: true,
             ..Default::default()
         }));
-        let loaded = Arc::new(AtomicBool::new(false));
 
         let reader_state = Arc::clone(&shared);
-        let reader_loaded = Arc::clone(&loaded);
         std::thread::spawn(move || {
             let reader = BufReader::new(stream);
             for line in reader.lines() {
@@ -153,17 +210,11 @@ impl Player {
                             _ => {}
                         }
                     }
-                    Some("file-loaded") => {
-                        state.idle = false;
-                        reader_loaded.store(true, Ordering::Relaxed);
-                    }
+                    Some("start-file") => state.on_start_file(),
+                    Some("file-loaded") => state.on_file_loaded(),
                     Some("end-file") => {
                         let failed = value.get("reason").and_then(Value::as_str) == Some("error");
-                        state.failed = failed;
-                        state.idle = true;
-                        if !failed {
-                            state.position = state.duration;
-                        }
+                        state.on_end_file(failed);
                     }
                     _ => {}
                 }
@@ -175,7 +226,6 @@ impl Player {
             socket,
             writer,
             shared,
-            loaded,
         };
 
         for (id, name) in [
@@ -202,16 +252,15 @@ impl Player {
     }
 
     pub fn load(&mut self, url: &str) {
-        self.loaded.store(false, Ordering::Relaxed);
-        {
-            let mut state = self.shared.lock().unwrap();
-            state.idle = false;
-            state.position = 0;
-            state.duration = 0;
-            state.failed = false;
-        }
+        self.shared.lock().unwrap().begin_load();
         self.send(vec!["loadfile".into(), url.into(), "replace".into()]);
         self.send(vec!["set".into(), "pause".into(), "no".into()]);
+    }
+
+    /// Resets playback state before a stream is resolved so `finished()` stays
+    /// false and the queue does not auto-advance while loading.
+    pub fn expect_load(&mut self) {
+        self.shared.lock().unwrap().expect_load();
     }
 
     pub fn toggle(&mut self) {
@@ -254,7 +303,7 @@ impl Player {
     }
 
     pub fn finished(&self) -> bool {
-        self.loaded.load(Ordering::Relaxed) && self.shared.lock().unwrap().idle
+        self.shared.lock().unwrap().finished()
     }
 
     pub fn take_failed(&mut self) -> bool {
@@ -287,8 +336,101 @@ mod tests {
     fn state_starts_idle() {
         let state = State::default();
         assert!(state.idle);
+        assert!(!state.finished());
         assert_eq!(state.position, 0);
         assert_eq!(state.duration, 0);
+    }
+
+    fn loaded_state() -> State {
+        let mut state = State::default();
+        state.begin_load();
+        state.on_start_file();
+        state.on_file_loaded();
+        state
+    }
+
+    #[test]
+    fn expect_load_clears_previous_playback_state() {
+        let mut state = loaded_state();
+        state.on_end_file(false);
+        state.position = 42;
+        state.duration = 180;
+        state.failed = true;
+        state.volume = 70;
+        assert!(state.finished());
+
+        state.expect_load();
+        assert!(!state.idle);
+        assert!(!state.failed);
+        assert_eq!(state.position, 0);
+        assert_eq!(state.duration, 0);
+        assert!(!state.finished());
+    }
+
+    #[test]
+    fn finished_stays_false_after_expect_load_until_end_file() {
+        let mut state = State::default();
+        state.expect_load();
+        assert!(!state.finished());
+
+        assert!(!state.on_end_file(false));
+        assert!(!state.finished());
+        assert!(!state.failed);
+
+        state.begin_load();
+        state.on_start_file();
+        state.on_file_loaded();
+        assert!(!state.finished());
+
+        assert!(state.on_end_file(false));
+        assert!(state.finished());
+    }
+
+    #[test]
+    fn stale_end_file_cannot_fail_or_skip_the_next_load() {
+        let mut state = loaded_state();
+        state.on_end_file(false);
+        assert!(state.finished());
+
+        state.expect_load();
+        assert!(!state.on_end_file(true));
+        assert!(!state.failed);
+        assert!(!state.finished());
+
+        state.begin_load();
+        // An old replaced track's end-file arrives before the new load starts.
+        assert!(!state.on_end_file(true));
+        assert!(!state.failed);
+
+        state.on_start_file();
+        assert!(state.on_end_file(true));
+        assert!(state.failed);
+        assert!(!state.finished());
+    }
+
+    #[test]
+    fn stale_file_loaded_is_ignored_until_the_new_load_has_started() {
+        let mut state = loaded_state();
+        assert!(!state.finished());
+
+        state.expect_load();
+        state.begin_load();
+        state.on_file_loaded();
+        assert!(!state.loaded);
+        assert!(!state.finished());
+
+        assert!(!state.on_end_file(true));
+        assert!(!state.failed);
+        assert!(!state.finished());
+
+        state.on_start_file();
+        state.on_file_loaded();
+        assert!(state.loaded);
+        assert!(!state.finished());
+        assert!(!state.idle);
+
+        assert!(state.on_end_file(false));
+        assert!(state.finished());
     }
 
 #[test]

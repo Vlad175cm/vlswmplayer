@@ -15,18 +15,23 @@ a separate app on top of it.
 
 ## What it does
 
-- **ZEN** — my personal SoundCloud wave, built from the tracks I like. I group
-  them into broad genres, pull similar tracks through SoundCloud's related
-  endpoint and genre search, never repeat a track, and keep the same artist out
-  of the last ten tracks. I remember the last 1000 tracks I started in ZEN and
-  the last artists, so a full restart does not bring them back. It is my
-  attempt at a Yandex Music "My Wave" for SoundCloud.
+- **ZEN** — my personal SoundCloud wave, built from the tracks I like. I take
+  my ten latest likes as seeds, and for each seed I pull similar tracks through
+  `/tracks/{id}/related`, the uploader's likes and the uploader's own tracks. A
+  track becomes a candidate when at least two of those signals agree or it
+  comes from the same artist. I keep the same artist out of the last ten and
+  never repeat a track from my last 100 started tracks, which I persist in
+  `zen_recent.json` so a full restart remembers them. When candidates run out I
+  widen the seeds with older likes and forget the oldest part of the 100-track
+  window. Responses are cached for 24 hours. It is my attempt at a Yandex
+  Music "My Wave" for SoundCloud.
 - **Search** SoundCloud tracks without logging in, through the same public
   `api-v2` endpoint the web player uses.
 - **Streams instantly** — the resolved HLS stream goes straight to `mpv`,
   no download before playback.
-- **Caches what you play.** First play streams and downloads in the
-  background; every next play starts from disk in well under a second.
+- **Caches what you play and what ZEN looks up.** First play streams and
+  downloads in the background; every next play starts from disk in well under
+  a second. ZEN API responses live for 24 hours in memory and on disk.
 - **Likes** — a local JSON list, a separate `LIKES` tab, `*` marker on rows.
 - **Portable library** — the hamburger menu exports and imports likes as one
   JSON file, so the same library moves between Linux and iOS.
@@ -66,7 +71,7 @@ cd vlswmplayer
 - `~/.local/share/icons/hicolor/256x256/apps/vlswmplayer.png`
 
 Pass a local file if you already downloaded one:
-`./install.sh ~/Downloads/vlswmplayer-1.4.2-x86_64.AppImage`.
+`./install.sh ~/Downloads/vlswmplayer-1.5.0-x86_64.AppImage`.
 The file is copied, so the build in the source tree stays where it is.
 
 ### Update
@@ -77,20 +82,22 @@ cd vlswmplayer
 ```
 
 It pulls the newest release from GitHub and replaces the binary, the desktop
-entry and the icon. Your likes (`~/.config/vlswmplayer`) and the track cache
-(`~/.cache/vlswmplayer`) are never touched.
+entry and the icon. Your likes (`~/.config/vlswmplayer`), the track cache and
+the ZEN lookup cache (`~/.cache/vlswmplayer`) are never touched. The old
+`zen_history.json` from earlier versions is removed automatically on first
+start.
 
 ### Run without installing
 
 ```bash
-chmod +x vlswmplayer-1.4.2-x86_64.AppImage
-./vlswmplayer-1.4.2-x86_64.AppImage
+chmod +x vlswmplayer-1.5.0-x86_64.AppImage
+./vlswmplayer-1.5.0-x86_64.AppImage
 ```
 
 If FUSE is not available:
 
 ```bash
-./vlswmplayer-1.4.2-x86_64.AppImage --appimage-extract-and-run
+./vlswmplayer-1.5.0-x86_64.AppImage --appimage-extract-and-run
 ```
 
 ## Controls
@@ -103,9 +110,9 @@ If FUSE is not available:
 | `↑` / `↓` | volume ±5 |
 | `TAB` | switch `ZEN` / `SEARCH` / `LIKES` |
 | `F` | like or unlike the selected track (on ZEN — the current one) |
-| `M` | open the menu (export or import likes, clear ZEN history) |
-| `1` / `2` / `3` | menu items while the menu is open |
-| `CTRL+SHIFT+C` | clear the track cache |
+| `M` | open the menu (export or import likes) |
+| `1` / `2` | menu items while the menu is open |
+| `CTRL+SHIFT+C` | clear the track cache and the ZEN lookup cache |
 | `/` | focus the search field |
 | `ENTER` | play the selected track; on ZEN — start or pause the wave |
 | `Q` | quit |
@@ -120,8 +127,9 @@ scrolls the list.
 | `~/.config/vlswmplayer/config` | volume, last query, UI scale |
 | `~/.config/vlswmplayer/likes.json` | liked tracks |
 | `~/.cache/vlswmplayer/tracks/` | cached audio, one file per track |
+| `~/.cache/vlswmplayer/zen/` | cached ZEN API responses, 24 hours |
 | `~/.cache/vlswmplayer/client_id` | SoundCloud client id refreshed from the website |
-| `~/.local/share/vlswmplayer/zen_history.json` | last 1000 started ZEN tracks and artists |
+| `~/.local/share/vlswmplayer/zen_recent.json` | last 100 started ZEN tracks and last 10 artists |
 
 Config example:
 
@@ -136,18 +144,30 @@ scale = 0.85
 - Search: `GET https://api-v2.soundcloud.com/search/tracks` with a `client_id`
   from the player's cache. If the id goes stale, the player scrapes a fresh one
   from `soundcloud.com` and caches it; `yt-dlp scsearch10` is the last fallback.
-- ZEN: liked tracks are hydrated in batches (`/tracks?ids=`), grouped into
-  HIP-HOP / ELECTRONIC / HARDSTYLE / AMBIENT / ROCK / POP / OTHER, and used as
-  seeds for `/tracks/{id}/related` and genre search. Candidates are filtered by
-  media availability, duration, already-played ids and the last ten artists.
-  The queue holds 20 tracks and refills below five.
+- ZEN: I hydrate likes in batches (`/tracks?ids=`) to learn each uploader's id
+  (stored in `likes.json` and in exported libraries). The ten latest likes are
+  the seeds; for each seed the player requests `/tracks/{id}/related`,
+  `/users/{id}/likes` and `/users/{id}/tracks`, caching every response for 24
+  hours in memory and under `~/.cache/vlswmplayer/zen`. Signals are counted per
+  distinct seed and source; a candidate is accepted with at least two signals
+  or the same uploader/artist key as a seed. Candidates must have playable
+  media, last at least 30 seconds, not be liked, not be in the last 100 started
+  tracks and not repeat an artist from the last ten. The queue keeps up to 20
+  tracks and refills when fewer than five remain; if candidates run out I widen
+  the seeds with older likes in batches of ten, and once the 100-track window
+  is exhausted the oldest 20 tracks are forgotten. `genre` and `tags` stay in
+  `likes.json` and exports for compatibility, but ZEN ignores them and never
+  searches by genre.
 - Playback: the track's `media.transcodings` entry is resolved into a direct
   HLS URL and handed to `mpv` over its JSON IPC socket. Encrypted
-  (`*-encrypted-hls`) tracks are filtered out.
+  (`*-encrypted-hls`) tracks are filtered out. Before the next stream resolves
+  I reset mpv's finished state so a completed track cannot skip the queue while
+  it loads.
 - State: mpv pushes `time-pos`, `duration`, `pause` and `idle-active` as
   property changes; the UI only reads them.
 - Cache: `yt-dlp` downloads the same track into `~/.cache/vlswmplayer/tracks`
-  while it plays, so the next start needs no network.
+  while it plays, so the next start needs no network. `CTRL+SHIFT+C` clears
+  both the track cache and the ZEN lookup cache.
 
 ## Build from source
 

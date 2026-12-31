@@ -12,6 +12,8 @@ pub fn export(path: &Path, tracks: &[Track]) -> Result<(), String> {
                 "id": t.id,
                 "title": t.title,
                 "artist": t.artist,
+                "artist_key": t.artist_key,
+                "uploader_id": t.uploader_id,
                 "duration": t.duration,
                 "url": t.url,
                 "artwork": t.artwork,
@@ -50,6 +52,18 @@ pub fn import(path: &Path) -> Result<Vec<Track>, String> {
                 .and_then(Value::as_str)
                 .unwrap_or("unknown")
                 .to_owned();
+            let artist_key = item
+                .get("artist_key")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|key| !key.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_default();
+            let uploader_id = match item.get("uploader_id") {
+                Some(Value::String(id)) => id.trim().to_owned(),
+                Some(Value::Number(id)) => id.to_string(),
+                _ => String::new(),
+            };
             Some(Track {
                 id,
                 title: item
@@ -57,8 +71,9 @@ pub fn import(path: &Path) -> Result<Vec<Track>, String> {
                     .and_then(Value::as_str)
                     .unwrap_or("untitled")
                     .to_owned(),
-                artist_key: artist.clone(),
+                artist_key,
                 artist,
+                uploader_id,
                 duration: item.get("duration").and_then(Value::as_u64).unwrap_or(0),
                 url: item
                     .get("url")
@@ -115,19 +130,39 @@ mod tests {
     }
 
     #[test]
+    fn numeric_uploader_id_is_accepted_on_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("likes.json");
+        let text = r#"{"kind":"likes","tracks":[
+            {"id":"1","title":"t","artist":"a","uploader_id":456,"url":"u"},
+            {"id":"2","title":"t2","artist":"b","uploader_id":"789","url":"u2"}
+        ]}"#;
+        std::fs::write(&path, text).unwrap();
+        let imported = import(&path).unwrap();
+        assert_eq!(imported[0].uploader_id, "456");
+        assert_eq!(imported[1].uploader_id, "789");
+        assert_eq!(imported[0].artist_key, "");
+    }
+
+    #[test]
     fn roundtrips_and_merges() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("likes.json");
         let mut source = vec![track("1"), track("2")];
         source[0].genre = "Ambient".into();
         source[0].tags = "chill".into();
+        source[0].artist_key = "Normalized Artist".into();
+        source[0].uploader_id = "42".into();
         export(&path, &source).unwrap();
 
         let imported = import(&path).unwrap();
         assert_eq!(imported.len(), 2);
         assert_eq!(imported[0].genre, "Ambient");
         assert_eq!(imported[0].tags, "chill");
+        assert_eq!(imported[0].artist_key, "Normalized Artist");
+        assert_eq!(imported[0].uploader_id, "42");
         assert_eq!(imported[1].title, "title 2");
+        assert_eq!(imported[1].uploader_id, "");
 
         let mut current = vec![track("1")];
         assert_eq!(merge(&mut current, imported), 1);

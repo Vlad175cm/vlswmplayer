@@ -12,7 +12,8 @@ mod theme;
 mod ui;
 mod util;
 mod zen;
-mod zen_history;
+mod zen_cache;
+mod zen_recent;
 
 use eframe::egui;
 
